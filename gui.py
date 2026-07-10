@@ -1,10 +1,16 @@
+"""Tkinter desktop GUI: login/registration, file analysis, threat-intel
+knowledge base, quarantine, statistics and the support desk."""
+
+from __future__ import annotations
+
 import json
+import logging
 import os
 import shutil
 import threading
 import uuid
-from datetime import datetime
 import tkinter as tk
+from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 try:
@@ -16,9 +22,12 @@ except ImportError:
     DND_FILES = None
     TkinterDnD = None
 
+from app_paths import QUARANTINE_DIR as APP_QUARANTINE_DIR, QUARANTINE_INDEX_PATH, ensure_app_data_dirs
+from constants import QUARANTINE_RISK_SCORE, RISK_SCORE_HIGH_THRESHOLD, RISK_SCORE_MEDIUM_THRESHOLD
 from server_client import ApiError, ParserServerClient
 from version import APP_COMPANY, APP_NAME, APP_VERSION_LABEL
-from app_paths import QUARANTINE_DIR as APP_QUARANTINE_DIR, QUARANTINE_INDEX_PATH, ensure_app_data_dirs
+
+logger = logging.getLogger(__name__)
 
 
 ROLE_LABELS = {
@@ -29,7 +38,6 @@ ROLE_LABELS = {
 ROLE_BY_LABEL = {label: value for value, label in ROLE_LABELS.items()}
 
 FONT_FAMILY = "Segoe UI"
-QUARANTINE_RISK_SCORE = 70
 SUPPORT_STATUSES = ("очікування", "в роботі", "вирішено", "закрито")
 SUPPORT_FILTER_STATUSES = ("Усі", "Очікування", "В роботі", "Вирішено", "Закрито")
 SUPPORT_CATEGORIES = (
@@ -70,6 +78,15 @@ COLORS = {
     "table": "#081827",
     "table_heading": "#103253",
 }
+
+# Single source of truth for the risk legend shown under the risk gauge -
+# derived from the same thresholds file_parser.py uses to classify a score,
+# so the legend can never contradict the gauge color (see draw_risk/risk_tags).
+RISK_LEGEND_ITEMS = (
+    (f"0-{RISK_SCORE_MEDIUM_THRESHOLD - 1} Низький", COLORS["success"]),
+    (f"{RISK_SCORE_MEDIUM_THRESHOLD}-{RISK_SCORE_HIGH_THRESHOLD - 1} Середній", COLORS["warning"]),
+    (f"{RISK_SCORE_HIGH_THRESHOLD}-100 Високий", COLORS["danger"]),
+)
 
 PAGE_META = {
     "analysis": ("Аналіз файлу", "Перевірка файлів та персональна історія аналізів"),
@@ -625,8 +642,6 @@ class FileParserClientApp:
             return
 
         base_url = self.default_server_url
-        if hasattr(self, "server_var"):
-            base_url = self.server_var.get().strip() or self.default_server_url
         username = self.register_username_var.get().strip()
         password = self.register_password_var.get()
         confirm = self.register_confirm_var.get()
@@ -679,6 +694,7 @@ class FileParserClientApp:
             self.server_features = health.get("features") or {}
             self.server_limits = health.get("limits") or {}
         except Exception:
+            logger.warning("Не вдалося отримати /api/health після входу", exc_info=True)
             self.server_features = {}
             self.server_limits = {}
         self.busy = False
@@ -1590,7 +1606,7 @@ class FileParserClientApp:
         tk.Frame(risk, bg=COLORS["border_soft"], height=1).pack(fill="x", pady=(0, 10))
         legend = tk.Frame(risk, bg=COLORS["surface"], bd=0)
         legend.pack(fill="x")
-        for label, color in (("0-29 Низький", COLORS["success"]), ("30-69 Середній", COLORS["warning"]), ("70-100 Високий", COLORS["danger"])):
+        for label, color in RISK_LEGEND_ITEMS:
             item = tk.Frame(legend, bg=COLORS["surface"], bd=0)
             item.pack(anchor="w", pady=2)
             tk.Label(item, text="●", bg=COLORS["surface"], fg=color, font=(FONT_FAMILY, 8)).pack(side="left")
@@ -1628,140 +1644,6 @@ class FileParserClientApp:
 
     def build_analysis_tab(self):
         self.build_analysis_tab_modern()
-        return
-        self.tab_analysis.rowconfigure(1, weight=1)
-        self.tab_analysis.columnconfigure(0, weight=1)
-
-        top = tk.Frame(self.tab_analysis, bg=COLORS["bg"], bd=0)
-        top.grid(row=0, column=0, sticky="ew", pady=(0, 14))
-        top.columnconfigure(0, weight=1)
-
-        upload_outer, upload = self.make_card(top, padding=14)
-        upload_outer.grid(row=0, column=0, sticky="ew", padx=(0, 14))
-        self.card_label(upload, "Оберіть файл для аналізу", size=11, weight="bold", fill="x", pady=(0, 10))
-        upload_body = tk.Frame(upload, bg=COLORS["surface"], bd=0)
-        upload_body.pack(fill="x")
-        upload_body.columnconfigure(0, weight=1)
-        upload_body.columnconfigure(2, weight=1)
-
-        self.drop_label = tk.Label(
-            upload_body,
-            text="Перетягніть файл сюди\nабо натисніть для вибору файлу",
-            bg=COLORS["surface_alt"],
-            fg=COLORS["muted"],
-            font=(FONT_FAMILY, 10, "bold"),
-            height=4,
-            bd=0,
-            justify="center",
-            cursor="hand2",
-            highlightbackground=COLORS["border"],
-            highlightthickness=1,
-        )
-        self.drop_label.grid(row=0, column=0, sticky="ew")
-        self.drop_label.bind("<Button-1>", lambda _event: self.choose_file())
-        if DND_AVAILABLE:
-            try:
-                self.drop_label.drop_target_register(DND_FILES)
-                self.drop_label.dnd_bind("<<Drop>>", self.on_drop)
-            except tk.TclError:
-                pass
-
-        tk.Frame(upload_body, bg=COLORS["border"], width=1).grid(row=0, column=1, sticky="ns", padx=18)
-        self.selected_file_var = tk.StringVar(value="Файл ще не вибрано")
-        tk.Label(
-            upload_body,
-            textvariable=self.selected_file_var,
-            bg=COLORS["surface"],
-            fg=COLORS["text"],
-            font=(FONT_FAMILY, 10, "bold"),
-            justify="left",
-            anchor="w",
-            padx=4,
-        ).grid(row=0, column=2, sticky="ew")
-
-        actions_outer, actions = self.make_card(top, padding=12)
-        actions_outer.grid(row=0, column=1, sticky="nsew")
-        self.analyze_button = ttk.Button(actions, text="Аналізувати", command=self.analyze_file, style="Primary.TButton")
-        self.analyze_button.pack(fill="x", pady=(0, 8))
-        ttk.Button(actions, text="Очистити", command=self.clear_file, style="Ghost.TButton").pack(fill="x", pady=(0, 8))
-        ttk.Button(actions, text="Оновити", command=self.refresh_all, style="Ghost.TButton").pack(fill="x")
-
-        body = tk.Frame(self.tab_analysis, bg=COLORS["bg"], bd=0)
-        body.grid(row=1, column=0, sticky="nsew")
-        body.rowconfigure(1, weight=1)
-        body.columnconfigure(1, weight=1)
-
-        risk_outer, risk = self.make_card(body, padding=16)
-        risk_outer.grid(row=0, column=0, sticky="nsew", padx=(0, 12), pady=(0, 12))
-        risk_outer.configure(width=220)
-        risk_outer.grid_propagate(False)
-        self.card_label(risk, "Оцінка ризику", size=11, weight="bold", fill="x")
-        self.risk_canvas = tk.Canvas(
-            risk,
-            width=178,
-            height=178,
-            bg=COLORS["surface"],
-            highlightthickness=0,
-        )
-        self.risk_canvas.pack(pady=(10, 0))
-
-        self.risk_label = tk.Label(
-            risk,
-            text="Немає аналізу",
-            bg=COLORS["surface"],
-            fg=COLORS["muted"],
-            font=(FONT_FAMILY, 14, "bold"),
-            wraplength=180,
-        )
-        self.risk_label.pack(pady=(4, 4))
-        self.risk_hint_var = tk.StringVar(value="Оберіть файл і запустіть аналіз")
-        tk.Label(
-            risk,
-            textvariable=self.risk_hint_var,
-            bg=COLORS["surface"],
-            fg=COLORS["muted"],
-            font=(FONT_FAMILY, 9),
-            wraplength=180,
-            justify="center",
-        ).pack(pady=(0, 12))
-        tk.Frame(risk, bg=COLORS["border"], height=1).pack(fill="x", pady=(0, 10))
-        legend = tk.Frame(risk, bg=COLORS["surface"], bd=0)
-        legend.pack(fill="x")
-        for label, color in (("0-29 Низький", COLORS["success"]), ("30-69 Середній", COLORS["warning"]), ("70-100 Високий", COLORS["danger"])):
-            item = tk.Frame(legend, bg=COLORS["surface"], bd=0)
-            item.pack(anchor="w", pady=1)
-            tk.Label(item, text="●", bg=COLORS["surface"], fg=color, font=(FONT_FAMILY, 8)).pack(side="left")
-            tk.Label(item, text=label, bg=COLORS["surface"], fg=COLORS["muted"], font=(FONT_FAMILY, 8)).pack(side="left", padx=(5, 0))
-
-        summary_outer, summary = self.make_card(body, padding=16)
-        summary_outer.grid(row=0, column=1, sticky="nsew", pady=(0, 12))
-        self.card_label(summary, "Підсумок аналізу", size=11, weight="bold", fill="x", pady=(0, 8))
-        self.summary_tree = self.make_tree(
-            summary,
-            ("field", "value"),
-            {"field": "Поле", "value": "Значення"},
-            {"field": 220, "value": 700},
-            height=10,
-        )
-
-        details_outer, details = self.make_card(body, padding=16)
-        details_outer.grid(row=1, column=0, columnspan=2, sticky="nsew")
-        self.card_label(details, "Деталі", size=11, weight="bold", fill="x", pady=(0, 8))
-        self.analysis_notebook = ttk.Notebook(details)
-        self.analysis_notebook.pack(fill="both", expand=True)
-
-        signals_tab = ttk.Frame(self.analysis_notebook, padding=6)
-        metadata_tab = ttk.Frame(self.analysis_notebook, padding=6)
-        self.analysis_notebook.add(signals_tab, text="Ознаки ризику")
-        self.analysis_notebook.add(metadata_tab, text="JSON метадані")
-
-        self.signals_tree = self.make_tree(
-            signals_tab,
-            ("points", "title", "description"),
-            {"points": "Бали", "title": "Ознака", "description": "Опис"},
-            {"points": 80, "title": 220, "description": 650},
-        )
-        self.metadata_text = self.make_text(metadata_tab)
 
     def make_form_entry(self, parent, label, variable, row, column, columnspan=1, width=22):
         block = tk.Frame(parent, bg=COLORS["surface"], bd=0)
@@ -1846,9 +1728,9 @@ class FileParserClientApp:
 
         text = str(level or "").strip().lower()
         if numeric_score is not None:
-            if numeric_score >= 70:
+            if numeric_score >= RISK_SCORE_HIGH_THRESHOLD:
                 return ("danger",)
-            if numeric_score >= 30:
+            if numeric_score >= RISK_SCORE_MEDIUM_THRESHOLD:
                 return ("warn",)
             return ("ok",)
         if text in ("high", "critical", "danger"):
@@ -3470,6 +3352,8 @@ class FileParserClientApp:
             self.set_file(paths[0])
 
     def analyze_file(self):
+        if self.busy:
+            return
         path = self.file_var.get().strip()
         if not path or not os.path.isfile(path):
             messagebox.showwarning("Файл", "Виберіть файл для аналізу")
@@ -3540,10 +3424,10 @@ class FileParserClientApp:
 
     def draw_risk(self, score, level):
         score = int(score or 0)
-        if score >= 60:
+        if score >= RISK_SCORE_HIGH_THRESHOLD:
             color = COLORS["danger"]
             hint = "Файл має ознаки підвищеного ризику"
-        elif score >= 25:
+        elif score >= RISK_SCORE_MEDIUM_THRESHOLD:
             color = COLORS["warning"]
             hint = "Є сигнали, які потребують уваги"
         else:
@@ -4647,6 +4531,7 @@ class FileParserClientApp:
             try:
                 result = task()
             except Exception as exc:
+                logger.warning("Background task failed: %s", exc, exc_info=True)
                 schedule(lambda exc=exc: on_error(exc))
                 return
             schedule(lambda result=result: on_success(result))

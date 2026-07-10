@@ -1,12 +1,27 @@
+"""Static, safe analysis of an uploaded file's bytes.
+
+This module never executes, opens, or interprets the analysed file as code.
+It only computes hashes, structural metadata (PE header), simple statistics
+(entropy, printable-character ratio) and a heuristic risk score.
+"""
+
+from __future__ import annotations
+
 import hashlib
 import json
+import logging
 import math
 import mimetypes
 import os
 import re
 import struct
+from collections import Counter
 from datetime import datetime
+from typing import Any
 
+from constants import RISK_LEVEL_LABELS, risk_level_for_score
+
+logger = logging.getLogger(__name__)
 
 EXECUTABLE_EXTENSIONS = {
     ".exe",
@@ -39,8 +54,68 @@ SCRIPT_KEYWORDS = [
     b"createobject",
 ]
 
+# --- Analyzer safety limits -------------------------------------------------
+# These caps keep analysis fast and bounded even for very large files: every
+# metric below is computed on a fixed-size prefix of the data instead of the
+# whole buffer, so runtime does not grow unbounded with file size.
+KILOBYTE = 1024
+MAGIC_PREVIEW_BYTES = 32
+STRING_SCAN_LIMIT_BYTES = 128 * KILOBYTE
+RISK_SIGNAL_SCAN_LIMIT_BYTES = 256 * KILOBYTE
+TYPE_DETECTION_LOOKAHEAD_BYTES = 4 * KILOBYTE
+PRINTABLE_RATIO_SAMPLE_BYTES = 128 * KILOBYTE
+# Entropy is a full-file statistic (accuracy suffers if it is only sampled),
+# but it must still stay bounded for very large files, so it is computed on
+# a prefix beyond this size. 8 MiB is large enough to give a representative
+# reading for typical malware samples while keeping worst-case latency low.
+ENTROPY_SAMPLE_LIMIT_BYTES = 8 * 1024 * KILOBYTE
+MAX_EXTRACTED_STRINGS = 20
+MIN_EXTRACTED_STRING_LENGTH = 5
 
-def sha_values(data):
+# --- Risk scoring points -----------------------------------------------------
+RISK_POINTS_EXECUTABLE_EXTENSION = 20
+RISK_POINTS_MACRO_EXTENSION = 18
+RISK_POINTS_DOUBLE_EXTENSION = 25
+RISK_POINTS_EXECUTABLE_FORMAT = 25
+RISK_POINTS_HIGH_ENTROPY = 15
+RISK_POINTS_SUSPICIOUS_STRING = 12
+RISK_POINTS_HIGH_ENTROPY_PE_SECTIONS = 12
+RISK_POINTS_EMPTY_FILE = 5
+HIGH_ENTROPY_THRESHOLD = 7.2
+MAX_REPORTED_HIGH_ENTROPY_SECTIONS = 5
+
+# --- PE header layout constants (see Microsoft PE/COFF specification) -------
+DOS_HEADER_MIN_SIZE = 0x40
+PE_OFFSET_FIELD_POSITION = 0x3C
+COFF_HEADER_SIZE = 24
+COFF_HEADER_FIELDS_OFFSET = 4
+OPTIONAL_HEADER_SIZE_OFFSET = 20
+OPTIONAL_HEADER_START_OFFSET = 24
+IMAGE_NT_OPTIONAL_HDR32_MAGIC = 0x10B
+IMAGE_NT_OPTIONAL_HDR64_MAGIC = 0x20B
+SUBSYSTEM_FIELD_OFFSET = 68
+SUBSYSTEM_FIELD_END_OFFSET = 70
+SECTION_HEADER_SIZE = 40
+SECTION_NAME_SIZE = 8
+MAX_PARSED_SECTIONS = 32
+
+PE_MACHINE_NAMES = {
+    0x014C: "x86",
+    0x8664: "x64",
+    0x01C0: "ARM",
+    0xAA64: "ARM64",
+}
+PE_SUBSYSTEM_NAMES = {
+    1: "Native",
+    2: "Windows GUI",
+    3: "Windows CUI",
+    9: "Windows CE GUI",
+    10: "EFI application",
+}
+
+
+def sha_values(data: bytes) -> dict[str, str]:
+    """Compute MD5, SHA-1 and SHA-256 hex digests of ``data``."""
     return {
         "md5": hashlib.md5(data).hexdigest(),
         "sha1": hashlib.sha1(data).hexdigest(),
@@ -48,32 +123,38 @@ def sha_values(data):
     }
 
 
-def shannon_entropy(data):
+def shannon_entropy(data: bytes) -> float:
+    """Compute the Shannon entropy (bits/byte) of ``data``.
+
+    Bounded to :data:`ENTROPY_SAMPLE_LIMIT_BYTES` so a single call can never
+    take more than roughly that many byte-counting operations, regardless of
+    how large the input file is.
+    """
     if not data:
         return 0.0
 
-    counts = [0] * 256
-    for byte in data:
-        counts[byte] += 1
+    sample = data[:ENTROPY_SAMPLE_LIMIT_BYTES]
+    counts = Counter(sample)
 
+    length = len(sample)
     entropy = 0.0
-    length = len(data)
-    for count in counts:
-        if count:
-            probability = count / length
-            entropy -= probability * math.log2(probability)
+    for count in counts.values():
+        probability = count / length
+        entropy -= probability * math.log2(probability)
     return round(entropy, 3)
 
 
-def printable_ratio(data):
+def printable_ratio(data: bytes) -> float:
+    """Fraction of bytes in ``data`` that are printable ASCII or whitespace."""
     if not data:
         return 0.0
     printable = sum(1 for byte in data if byte in (9, 10, 13) or 32 <= byte <= 126)
     return round(printable / len(data), 3)
 
 
-def magic_info(data):
-    prefix = data[:32]
+def magic_info(data: bytes) -> dict[str, str]:
+    """Hex/ASCII preview of the first bytes of ``data`` (file "magic")."""
+    prefix = data[:MAGIC_PREVIEW_BYTES]
     ascii_preview = "".join(chr(byte) if 32 <= byte <= 126 else "." for byte in prefix)
     return {
         "hex": prefix.hex(" "),
@@ -81,8 +162,9 @@ def magic_info(data):
     }
 
 
-def guess_file_type(data, extension):
-    lowered = data[:4096].lower()
+def guess_file_type(data: bytes, extension: str) -> str:
+    """Best-effort human-readable file type from magic bytes and extension."""
+    lowered = data[:TYPE_DETECTION_LOOKAHEAD_BYTES].lower()
     if data.startswith(b"MZ"):
         return "Windows PE executable"
     if data.startswith(b"\x7fELF"):
@@ -111,24 +193,31 @@ def guess_file_type(data, extension):
         return "Archive"
     if extension in DOCUMENT_EXTENSIONS or extension in MACRO_EXTENSIONS:
         return "Office/document"
-    if printable_ratio(data[:8192]) > 0.85:
+    if printable_ratio(data[:TYPE_DETECTION_LOOKAHEAD_BYTES * 2]) > 0.85:
         return "Text"
     return "Unknown binary"
 
 
-def parse_pe(data):
-    info = {"is_pe": False, "sections": []}
-    if len(data) < 0x40 or not data.startswith(b"MZ"):
+def parse_pe(data: bytes) -> dict[str, Any]:
+    """Parse a minimal subset of the PE/COFF header, if present.
+
+    Purely a passive binary parser (struct.unpack over a bytes buffer) - it
+    never loads, maps or executes the file.
+    """
+    info: dict[str, Any] = {"is_pe": False, "sections": []}
+    if len(data) < DOS_HEADER_MIN_SIZE or not data.startswith(b"MZ"):
         return info
 
     try:
-        pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
-        if pe_offset + 24 > len(data) or data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
+        pe_offset = struct.unpack_from("<I", data, PE_OFFSET_FIELD_POSITION)[0]
+        if pe_offset + COFF_HEADER_SIZE > len(data) or data[pe_offset : pe_offset + 4] != b"PE\x00\x00":
             return info
 
-        machine, section_count, timestamp = struct.unpack_from("<HHI", data, pe_offset + 4)
-        optional_size = struct.unpack_from("<H", data, pe_offset + 20)[0]
-        optional_offset = pe_offset + 24
+        machine, section_count, timestamp = struct.unpack_from(
+            "<HHI", data, pe_offset + COFF_HEADER_FIELDS_OFFSET
+        )
+        optional_size = struct.unpack_from("<H", data, pe_offset + OPTIONAL_HEADER_SIZE_OFFSET)[0]
+        optional_offset = pe_offset + OPTIONAL_HEADER_START_OFFSET
         section_offset = optional_offset + optional_size
         optional_magic = (
             struct.unpack_from("<H", data, optional_offset)[0]
@@ -136,46 +225,30 @@ def parse_pe(data):
             else 0
         )
 
-        machine_names = {
-            0x014C: "x86",
-            0x8664: "x64",
-            0x01C0: "ARM",
-            0xAA64: "ARM64",
-        }
-        subsystem_names = {
-            1: "Native",
-            2: "Windows GUI",
-            3: "Windows CUI",
-            9: "Windows CE GUI",
-            10: "EFI application",
-        }
         subsystem = None
-        if optional_magic == 0x10B and optional_offset + 70 <= len(data):
-            subsystem = struct.unpack_from("<H", data, optional_offset + 68)[0]
-        elif optional_magic == 0x20B and optional_offset + 70 <= len(data):
-            subsystem = struct.unpack_from("<H", data, optional_offset + 68)[0]
+        if optional_magic in (IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC):
+            if optional_offset + SUBSYSTEM_FIELD_END_OFFSET <= len(data):
+                subsystem = struct.unpack_from("<H", data, optional_offset + SUBSYSTEM_FIELD_OFFSET)[0]
 
         info.update(
             {
                 "is_pe": True,
-                "machine": machine_names.get(machine, hex(machine)),
+                "machine": PE_MACHINE_NAMES.get(machine, hex(machine)),
                 "section_count": section_count,
-                "compile_time": datetime.fromtimestamp(timestamp).isoformat()
-                if timestamp
-                else "",
-                "pe_format": "PE32+" if optional_magic == 0x20B else "PE32",
-                "subsystem": subsystem_names.get(subsystem, str(subsystem or "")),
+                "compile_time": datetime.fromtimestamp(timestamp).isoformat() if timestamp else "",
+                "pe_format": "PE32+" if optional_magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC else "PE32",
+                "subsystem": PE_SUBSYSTEM_NAMES.get(subsystem, str(subsystem or "")),
             }
         )
 
-        for index in range(min(section_count, 32)):
-            offset = section_offset + index * 40
-            if offset + 40 > len(data):
+        for index in range(min(section_count, MAX_PARSED_SECTIONS)):
+            offset = section_offset + index * SECTION_HEADER_SIZE
+            if offset + SECTION_HEADER_SIZE > len(data):
                 break
-            raw_name = data[offset : offset + 8].split(b"\x00", 1)[0]
+            raw_name = data[offset : offset + SECTION_NAME_SIZE].split(b"\x00", 1)[0]
             name = raw_name.decode("ascii", errors="replace")
             virtual_size, virtual_address, raw_size, raw_pointer = struct.unpack_from(
-                "<IIII", data, offset + 8
+                "<IIII", data, offset + SECTION_NAME_SIZE
             )
             section_data = data[raw_pointer : raw_pointer + raw_size]
             info["sections"].append(
@@ -188,14 +261,17 @@ def parse_pe(data):
                 }
             )
     except (struct.error, OSError, OverflowError, ValueError):
+        logger.debug("Failed to fully parse PE header", exc_info=True)
         return info
 
     return info
 
 
-def extract_strings(data, limit=20):
-    values = []
-    for match in re.finditer(rb"[ -~]{5,}", data[:128 * 1024]):
+def extract_strings(data: bytes, limit: int = MAX_EXTRACTED_STRINGS) -> list[str]:
+    """Extract up to ``limit`` distinct printable ASCII strings from ``data``."""
+    values: list[str] = []
+    pattern = rb"[ -~]{%d,}" % MIN_EXTRACTED_STRING_LENGTH
+    for match in re.finditer(pattern, data[:STRING_SCAN_LIMIT_BYTES]):
         text = match.group(0).decode("utf-8", errors="replace")
         if text not in values:
             values.append(text)
@@ -204,7 +280,8 @@ def extract_strings(data, limit=20):
     return values
 
 
-def double_extension(filename):
+def double_extension(filename: str) -> bool:
+    """Detect a "document.pdf.exe"-style disguised double extension."""
     lower = filename.lower()
     parts = lower.split(".")
     if len(parts) < 3:
@@ -214,12 +291,20 @@ def double_extension(filename):
     return previous in DOCUMENT_EXTENSIONS | ARCHIVE_EXTENSIONS and current in EXECUTABLE_EXTENSIONS
 
 
-def risk_from_signals(data, filename, extension, file_type, entropy, pe_info):
+def risk_from_signals(
+    data: bytes,
+    filename: str,
+    extension: str,
+    file_type: str,
+    entropy: float,
+    pe_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Compute a heuristic 0-100 risk score with a breakdown of contributing signals."""
     score = 0
-    signals = []
-    lower_data = data[:256 * 1024].lower()
+    signals: list[dict[str, Any]] = []
+    lower_data = data[:RISK_SIGNAL_SCAN_LIMIT_BYTES].lower()
 
-    def add(points, title, description):
+    def add(points: int, title: str, description: str) -> None:
         nonlocal score
         score += points
         signals.append(
@@ -231,57 +316,65 @@ def risk_from_signals(data, filename, extension, file_type, entropy, pe_info):
         )
 
     if extension in EXECUTABLE_EXTENSIONS:
-        add(20, "Виконуване розширення", f"Файл має розширення {extension}.")
+        add(RISK_POINTS_EXECUTABLE_EXTENSION, "Виконуване розширення", f"Файл має розширення {extension}.")
 
     if extension in MACRO_EXTENSIONS:
-        add(18, "Office-файл з макросами", "Формат може містити VBA-макроси.")
+        add(RISK_POINTS_MACRO_EXTENSION, "Office-файл з макросами", "Формат може містити VBA-макроси.")
 
     if double_extension(filename):
-        add(25, "Подвійне розширення", "Файл схожий на документ, але завершується виконуваним розширенням.")
+        add(
+            RISK_POINTS_DOUBLE_EXTENSION,
+            "Подвійне розширення",
+            "Файл схожий на документ, але завершується виконуваним розширенням.",
+        )
 
     if "executable" in file_type.lower():
-        add(25, "Виконуваний формат", f"Вміст визначено як {file_type}.")
+        add(RISK_POINTS_EXECUTABLE_FORMAT, "Виконуваний формат", f"Вміст визначено як {file_type}.")
 
-    if entropy >= 7.2:
-        add(15, "Висока ентропія", "Файл може бути стиснений, зашифрований або упакований.")
+    if entropy >= HIGH_ENTROPY_THRESHOLD:
+        add(RISK_POINTS_HIGH_ENTROPY, "Висока ентропія", "Файл може бути стиснений, зашифрований або упакований.")
 
     for keyword in SCRIPT_KEYWORDS:
         if keyword in lower_data:
-            add(12, "Підозрілий рядок", f"Знайдено фрагмент: {keyword.decode('ascii', errors='replace')}")
+            add(
+                RISK_POINTS_SUSPICIOUS_STRING,
+                "Підозрілий рядок",
+                f"Знайдено фрагмент: {keyword.decode('ascii', errors='replace')}",
+            )
             break
 
     if pe_info.get("is_pe"):
         high_entropy_sections = [
             section["name"]
             for section in pe_info.get("sections", [])
-            if section.get("entropy", 0) >= 7.2
+            if section.get("entropy", 0) >= HIGH_ENTROPY_THRESHOLD
         ]
         if high_entropy_sections:
             add(
-                12,
+                RISK_POINTS_HIGH_ENTROPY_PE_SECTIONS,
                 "PE-секції з високою ентропією",
-                ", ".join(high_entropy_sections[:5]),
+                ", ".join(high_entropy_sections[:MAX_REPORTED_HIGH_ENTROPY_SECTIONS]),
             )
 
     if not data:
-        add(5, "Порожній файл", "Файл не містить даних.")
+        add(RISK_POINTS_EMPTY_FILE, "Порожній файл", "Файл не містить даних.")
 
     score = min(score, 100)
-    if score >= 60:
-        risk_level = "Високий ризик"
-    elif score >= 25:
-        risk_level = "Середній ризик"
-    else:
-        risk_level = "Низький ризик"
+    risk_level = risk_level_for_score(score)
 
     return {
         "score": score,
-        "level": risk_level,
+        "level": RISK_LEVEL_LABELS[risk_level],
         "signals": signals,
     }
 
 
-def analyze_file_bytes(data, filename):
+def analyze_file_bytes(data: bytes, filename: str) -> dict[str, Any]:
+    """Run the full static analysis pipeline over ``data`` and build a report.
+
+    The file is never executed, opened by an external program, or
+    interpreted as anything other than a passive byte buffer.
+    """
     filename = os.path.basename(filename or "uploaded.bin")
     extension = os.path.splitext(filename)[1].lower()
     hashes = sha_values(data)
@@ -291,6 +384,14 @@ def analyze_file_bytes(data, filename):
     pe_info = parse_pe(data)
     risk = risk_from_signals(data, filename, extension, file_type, entropy, pe_info)
 
+    logger.info(
+        "Analyzed %s (%d bytes): risk=%s score=%d",
+        filename,
+        len(data),
+        risk["level"],
+        risk["score"],
+    )
+
     metadata = {
         "filename": filename,
         "extension": extension,
@@ -298,7 +399,7 @@ def analyze_file_bytes(data, filename):
         "mime_type": mime_type,
         "file_type": file_type,
         "entropy": entropy,
-        "printable_ratio": printable_ratio(data[:128 * 1024]),
+        "printable_ratio": printable_ratio(data[:PRINTABLE_RATIO_SAMPLE_BYTES]),
         "magic": magic_info(data),
         "hashes": hashes,
         "pe": pe_info,
@@ -322,5 +423,6 @@ def analyze_file_bytes(data, filename):
     }
 
 
-def report_to_json(report):
+def report_to_json(report: dict[str, Any]) -> str:
+    """Serialize an analysis report to a pretty-printed JSON string."""
     return json.dumps(report, ensure_ascii=False, indent=2)

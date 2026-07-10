@@ -36,7 +36,6 @@ IS-MalwareLab — навчальний Python-застосунок на тему
 | `main.py` | основна точка входу |
 | `desktop_app.py` | запуск desktop-версії |
 | `gui.py` | графічний інтерфейс |
-| `database.py` | робота з базою даних |
 | `file_parser.py` | аналіз файлів |
 | `server.py` | серверна частина |
 | `server_client.py` | клієнтська взаємодія із сервером |

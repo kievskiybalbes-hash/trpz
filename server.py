@@ -1,20 +1,33 @@
+"""HTTP API server: auth, file-scan storage, threat-intel knowledge base, support desk.
+
+Runs either embedded (spawned by desktop_app.py on a background thread) or
+standalone (``python server.py``). Storage is SQLite by default, or
+PostgreSQL when a ``DATABASE_URL`` is configured (see :func:`database_url`).
+"""
+
+from __future__ import annotations
+
 import base64
+import hashlib
 import json
+import logging
 import os
 import secrets
 import sqlite3
 import sys
-from decimal import Decimal
 from datetime import datetime, timedelta
+from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
-import hashlib
 
-from file_parser import analyze_file_bytes
-from vt_api import VirusTotalClient, VirusTotalError, extract_attributes, extract_stats, has_api_key
-from version import APP_NAME, APP_VERSION
 from app_paths import DATABASE_URL_PATH, SERVER_DATA_DIR, SERVER_DB_PATH, ensure_app_data_dirs
+from file_parser import analyze_file_bytes
+from logging_config import setup_logging
+from version import APP_NAME, APP_VERSION
+from vt_api import VirusTotalClient, VirusTotalError, extract_attributes, extract_stats, has_api_key
+
+logger = logging.getLogger(__name__)
 
 
 HOST = os.environ.get("SERVER_HOST") or ("0.0.0.0" if os.environ.get("PORT") else "127.0.0.1")
@@ -27,11 +40,55 @@ SESSION_HOURS = 12
 DATABASE_URL_ENV = "DATABASE_URL"
 DATABASE_URL_FILE = "database_url.txt"
 
+# How long (seconds) a request handler will block on a single socket
+# read/write before giving up. Without this, a client that opens a
+# connection and trickles bytes in very slowly (or not at all) can tie up a
+# handler thread indefinitely (Slowloris-style DoS).
+REQUEST_SOCKET_TIMEOUT_SECONDS = 60
+
+# Upper bound on the JSON request body for every endpoint EXCEPT
+# /api/analyze-file (which has its own, much larger, encoded_upload_limit_bytes()).
+# Keeps a malicious/broken client from forcing the server to buffer an
+# unbounded body into memory on a plain login/CRUD request.
+DEFAULT_JSON_BODY_LIMIT_BYTES = 2 * 1024 * 1024
+
+# When a request body is rejected for being too large, its bytes are still
+# sitting unread in the socket's receive buffer. Responding without reading
+# them first can make the OS reset the TCP connection (Windows in particular
+# sends a hard RST instead of a graceful close when unread data remains),
+# so the client never even sees the error response - it just sees a broken
+# connection. Draining bounded oversized bodies avoids that; bodies beyond
+# this cap are rejected without draining (a rare/abusive case where a clean
+# error response is a lesser concern than reading many extra megabytes).
+MAX_DRAINABLE_OVERSIZED_BODY_BYTES = 16 * 1024 * 1024
+REQUEST_DRAIN_CHUNK_BYTES = 64 * 1024
+
+# base64 inflates payload size by ~4/3; this ratio (with headroom) is the
+# single source of truth for "is this encoded upload too big" checks.
+BASE64_SIZE_OVERHEAD_RATIO = 1.38
+BASE64_SIZE_OVERHEAD_MARGIN_BYTES = 64 * 1024
+
+# PBKDF2-HMAC-SHA256 iteration count for password hashing. NOTE: this value
+# is baked into every already-stored password hash (the iteration count is
+# not stored per-row), so it cannot be raised without a migration that
+# re-hashes existing users on their next successful login. Left at the
+# original value intentionally; raising it is a follow-up task, not a
+# drop-in constant change.
+PASSWORD_HASH_ITERATIONS = 120_000
+
 ROLES = {"user", "manager", "admin"}
 PUBLIC_REGISTRATION_ROLE = "user"
 SUPPORT_STATUSES = {"очікування", "в роботі", "вирішено", "закрито"}
 SUPPORT_STATUS_WAITING = "очікування"
 SUPPORT_PRIORITIES = {"низький", "середній", "високий", "критичний"}
+
+# Allowlists for the table/column names that are ever interpolated into SQL
+# via f-strings below. Never derived from request input - kept as explicit
+# constants so that stays true by construction, not just by convention.
+DICTIONARY_TABLES = frozenset({"malware_families", "threat_types", "sources"})
+LINK_TABLES = frozenset(
+    {"sample_indicator_links", "incident_sample_links", "incident_indicator_links"}
+)
 
 
 class UserAlreadyExistsError(RuntimeError):
@@ -126,6 +183,10 @@ def get_connection():
     except OSError as exc:
         raise RuntimeError(f"Не вдалося відкрити файл бази даних: {DB_FILE}") from exc
     conn.row_factory = sqlite3.Row
+    # SQLite does not enforce FOREIGN KEY constraints unless this is set on
+    # every connection - without it the FOREIGN KEY(...) declarations in the
+    # schema below are documentation only.
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -169,7 +230,8 @@ def number_or_zero(value):
 
 
 def encoded_upload_limit_bytes():
-    return int(MAX_UPLOAD_BYTES * 1.38) + 64 * 1024
+    """Max size (bytes) of a base64-encoded upload, including its JSON envelope."""
+    return int(MAX_UPLOAD_BYTES * BASE64_SIZE_OVERHEAD_RATIO) + BASE64_SIZE_OVERHEAD_MARGIN_BYTES
 
 
 def password_hash(password, salt=None):
@@ -178,7 +240,7 @@ def password_hash(password, salt=None):
         "sha256",
         password.encode("utf-8"),
         bytes.fromhex(salt),
-        120_000,
+        PASSWORD_HASH_ITERATIONS,
     ).hex()
     return salt, digest
 
@@ -442,6 +504,23 @@ def migrate_support_schema(conn):
     ensure_column(conn, "support_messages", "deleted_by", "INTEGER")
 
 
+# Indexes for the columns that every list/filter/join endpoint above actually
+# queries on. CREATE INDEX IF NOT EXISTS is safe to re-run on every startup
+# and syntax-compatible between SQLite and PostgreSQL.
+INDEX_DEFINITIONS = """
+CREATE INDEX IF NOT EXISTS idx_file_scans_user_id ON file_scans(user_id);
+CREATE INDEX IF NOT EXISTS idx_file_scans_created_at ON file_scans(created_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_user_id ON audit_logs(user_id);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_user_id ON support_tickets(user_id);
+CREATE INDEX IF NOT EXISTS idx_support_messages_ticket_id ON support_messages(ticket_id);
+CREATE INDEX IF NOT EXISTS idx_incidents_created_by ON incidents(created_by);
+CREATE INDEX IF NOT EXISTS idx_malware_samples_family_id ON malware_samples(family_id);
+CREATE INDEX IF NOT EXISTS idx_indicators_source_id ON indicators(source_id);
+"""
+
+
 def init_db():
     ensure_app_data_dirs()
 
@@ -555,17 +634,46 @@ def init_db():
             conn.executescript(knowledge_schema("INTEGER"))
             conn.executescript(support_schema("INTEGER"))
             migrate_support_schema(conn)
+
+        conn.executescript(INDEX_DEFINITIONS)
         count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
         conn.commit()
     finally:
         conn.close()
 
     if count == 0:
-        create_user("admin", "admin123", "admin")
-        create_user("manager", "manager123", "manager")
-        create_user("user", "user123", "user")
+        seed_default_users()
 
     seed_knowledge_base()
+
+
+# (username, role) pairs bootstrapped on first run when the users table is
+# empty. Passwords are generated fresh each time (see seed_default_users) -
+# never hardcoded - so a well-known default credential can't ship in the app.
+DEFAULT_ACCOUNT_SPECS = (
+    ("admin", "admin"),
+    ("manager", "manager"),
+    ("user", "user"),
+)
+
+
+def seed_default_users():
+    """Create the initial admin/manager/user accounts with random one-time passwords.
+
+    The generated passwords are logged once (WARNING level, server log +
+    console) so whoever runs the server for the first time can retrieve
+    them; they are not persisted anywhere else in plain text.
+    """
+    for username, role in DEFAULT_ACCOUNT_SPECS:
+        password = secrets.token_urlsafe(12)
+        create_user(username, password, role)
+        logger.warning(
+            "Створено обліковий запис за замовчуванням '%s' (роль: %s) "
+            "з одноразовим паролем: %s -- змініть цей пароль одразу після першого входу.",
+            username,
+            role,
+            password,
+        )
 
 
 def row_to_user(row):
@@ -670,7 +778,7 @@ def get_or_create_named(conn, table, name, extra=None):
     name = text_value(name)
     if not name:
         return None
-    if table not in {"malware_families", "threat_types", "sources"}:
+    if table not in DICTIONARY_TABLES:
         raise ValueError("Unsupported dictionary table")
 
     row = conn.execute(f"SELECT id FROM {table} WHERE LOWER(name)=LOWER(?)", (name,)).fetchone()
@@ -743,7 +851,7 @@ def parse_indicator_lines(raw):
 def insert_link(conn, table, first_column, second_column, first_id, second_id):
     if not first_id or not second_id:
         return
-    if table not in {"sample_indicator_links", "incident_sample_links", "incident_indicator_links"}:
+    if table not in LINK_TABLES:
         raise ValueError("Unsupported link table")
     if use_postgres():
         sql = (
@@ -1294,15 +1402,6 @@ def write_support_audit(conn, ticket_id, actor_user_id, action, old_status=None,
     )
 
 
-def support_audit(ticket_id, actor_user_id, action, old_status=None, new_status=None, details=None):
-    conn = get_connection()
-    try:
-        write_support_audit(conn, ticket_id, actor_user_id, action, old_status, new_status, details)
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def row_to_support_ticket(row):
     return {
         "id": row["id"],
@@ -1355,10 +1454,14 @@ def row_to_support_audit(row):
 
 
 class ParserRequestHandler(BaseHTTPRequestHandler):
+    """Routes /api/* requests to handle_* methods; JSON in, JSON out."""
+
     server_version = f"{APP_NAME}-Server/{APP_VERSION}"
+    # Per-socket-operation timeout (see REQUEST_SOCKET_TIMEOUT_SECONDS docstring above).
+    timeout = REQUEST_SOCKET_TIMEOUT_SECONDS
 
     def log_message(self, format, *args):
-        print(f"[{now_iso()}] {self.address_string()} {format % args}")
+        logger.info("%s %s", self.address_string(), format % args)
 
     def _send_json(self, payload, status=HTTPStatus.OK):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -1374,13 +1477,37 @@ class ParserRequestHandler(BaseHTTPRequestHandler):
     def _error(self, message, status=HTTPStatus.BAD_REQUEST):
         self._send_json({"error": message}, status)
 
+    def _drain_request_body(self, length):
+        """Read and discard up to length bytes so a client that already
+        started (or is still) sending an oversized body gets to complete its
+        write and receive our error response, instead of the connection
+        being abruptly reset. See MAX_DRAINABLE_OVERSIZED_BODY_BYTES.
+        """
+        if length > MAX_DRAINABLE_OVERSIZED_BODY_BYTES:
+            self.close_connection = True
+            return
+        remaining = length
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(REQUEST_DRAIN_CHUNK_BYTES, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            self.close_connection = True
+
     def _read_json(self):
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0:
             return {}
         path = urlparse(self.path).path
-        if path == "/api/analyze-file" and length > encoded_upload_limit_bytes():
-            raise ValueError(f"Файл завеликий. Максимальний розмір: {MAX_UPLOAD_MB} MB")
+        if path == "/api/analyze-file":
+            if length > encoded_upload_limit_bytes():
+                self._drain_request_body(length)
+                raise ValueError(f"Файл завеликий. Максимальний розмір: {MAX_UPLOAD_MB} MB")
+        elif length > DEFAULT_JSON_BODY_LIMIT_BYTES:
+            self._drain_request_body(length)
+            raise ValueError("Тіло запиту завелике")
         raw = self.rfile.read(length)
         try:
             return json.loads(raw.decode("utf-8"))
@@ -1480,8 +1607,11 @@ class ParserRequestHandler(BaseHTTPRequestHandler):
                 self.handle_users()
             else:
                 self._error("Not found", HTTPStatus.NOT_FOUND)
-        except Exception as exc:
-            self._error(str(exc), HTTPStatus.INTERNAL_SERVER_ERROR)
+        except ValueError as exc:
+            self._error(str(exc), HTTPStatus.BAD_REQUEST)
+        except Exception:
+            logger.exception("Unhandled error while handling GET %s", path)
+            self._error("Внутрішня помилка сервера", HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -1533,10 +1663,11 @@ class ParserRequestHandler(BaseHTTPRequestHandler):
             else:
                 self._error("Not found", HTTPStatus.NOT_FOUND)
         except ValueError as exc:
-            status = HTTPStatus.REQUEST_ENTITY_TOO_LARGE if "завеликий" in str(exc).lower() else HTTPStatus.BAD_REQUEST
+            status = HTTPStatus.REQUEST_ENTITY_TOO_LARGE if "завелик" in str(exc).lower() else HTTPStatus.BAD_REQUEST
             self._error(str(exc), status)
-        except Exception as exc:
-            self._error(str(exc), HTTPStatus.INTERNAL_SERVER_ERROR)
+        except Exception:
+            logger.exception("Unhandled error while handling POST %s", path)
+            self._error("Внутрішня помилка сервера", HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def handle_login(self, payload):
         username = (payload.get("username") or "").strip()
@@ -1711,7 +1842,7 @@ class ParserRequestHandler(BaseHTTPRequestHandler):
         if not user:
             return
 
-        limit = min(int((query.get("limit") or ["100"])[0]), 500)
+        limit = query_limit(query)
         include_json = (query.get("include_json") or ["0"])[0] == "1"
 
         if user["role"] == "manager":
@@ -1745,13 +1876,10 @@ class ParserRequestHandler(BaseHTTPRequestHandler):
         if not user:
             return
 
-        where = ""
-        params = []
-
         conn = get_connection()
         try:
             totals = conn.execute(
-                f"""
+                """
                 SELECT
                     COUNT(*) AS total,
                     SUM(CASE WHEN risk_level='Високий ризик' THEN 1 ELSE 0 END) AS high,
@@ -1759,47 +1887,39 @@ class ParserRequestHandler(BaseHTTPRequestHandler):
                     SUM(CASE WHEN risk_level='Низький ризик' THEN 1 ELSE 0 END) AS low,
                     AVG(risk_score) AS avg_score
                 FROM file_scans
-                {where}
-                """,
-                params,
+                """
             ).fetchone()
 
             by_extension = conn.execute(
-                f"""
+                """
                 SELECT COALESCE(NULLIF(extension, ''), '(без розширення)') AS label,
                        COUNT(*) AS count,
                        ROUND(AVG(risk_score), 1) AS avg_score
                 FROM file_scans
-                {where}
                 GROUP BY COALESCE(NULLIF(extension, ''), '(без розширення)')
                 ORDER BY count DESC, avg_score DESC
                 LIMIT 10
-                """,
-                params,
+                """
             ).fetchall()
 
             by_day = conn.execute(
-                f"""
+                """
                 SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS count
                 FROM file_scans
-                {where}
                 GROUP BY day
                 ORDER BY day DESC
                 LIMIT 14
-                """,
-                params,
+                """
             ).fetchall()
 
             high_risk = conn.execute(
-                f"""
+                """
                 SELECT file_scans.*, users.username
                 FROM file_scans
                 JOIN users ON users.id = file_scans.user_id
-                {where}
                 ORDER BY risk_score DESC, created_at DESC
                 LIMIT 10
-                """,
-                params,
+                """
             ).fetchall()
 
             by_user = conn.execute(
@@ -2343,6 +2463,9 @@ class ParserRequestHandler(BaseHTTPRequestHandler):
                 ),
             )
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -3157,7 +3280,10 @@ class ParserRequestHandler(BaseHTTPRequestHandler):
         if not admin:
             return
 
-        user_id = int(payload.get("user_id") or 0)
+        user_id = int_value(payload.get("user_id"))
+        if user_id is None:
+            self._error("user_id is required")
+            return
         is_active = 1 if payload.get("is_active") else 0
         if user_id == admin["id"] and not is_active:
             self._error("Admin cannot deactivate own account")
@@ -3182,7 +3308,10 @@ class ParserRequestHandler(BaseHTTPRequestHandler):
         if not admin:
             return
 
-        user_id = int(payload.get("user_id") or 0)
+        user_id = int_value(payload.get("user_id"))
+        if user_id is None:
+            self._error("user_id is required")
+            return
         role = payload.get("role") or ""
         if role not in ROLES:
             self._error("Invalid role")
@@ -3219,19 +3348,19 @@ def server_url(server):
 
 
 def print_startup(server):
-    print(f"{APP_NAME} server started: {server_url(server)}")
-    print(f"Application version: {APP_VERSION}")
-    print(f"Database: {database_label()}")
-    print("Default users: admin/admin123, manager/manager123, user/user123")
+    logger.info("%s server started: %s", APP_NAME, server_url(server))
+    logger.info("Application version: %s", APP_VERSION)
+    logger.info("Database: %s", database_label())
 
 
 def run_server(host=HOST, port=PORT):
+    setup_logging()
     server = create_server(host, port)
     print_startup(server)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("Stopping server...")
+        logger.info("Stopping server...")
     finally:
         server.server_close()
 
