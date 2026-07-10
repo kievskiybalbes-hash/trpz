@@ -1,0 +1,10 @@
+APP_NAME = "IS-MalwareLab"
+APP_COMPANY = "ТОВ «CyberTech Solutions»"
+APP_VERSION = "0.5.4.1"
+APP_VERSION_LABEL = "0.5.4 (build 1)"
+APP_STAGE = "release"
+
+VERSION_MAJOR = 0
+VERSION_MINOR = 5
+VERSION_PATCH = 4
+VERSION_BUILD = 1
