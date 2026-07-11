@@ -185,9 +185,7 @@ class VirusTotalClient:
             logger.debug("VirusTotal error response was not JSON: %s", message)
 
         if response.status_code == 429:
-            raise VirusTotalRateLimitError(
-                f"Перевищено ліміт запитів до VirusTotal (429): {message}"
-            )
+            raise VirusTotalRateLimitError(f"Перевищено ліміт запитів до VirusTotal (429): {message}")
         raise VirusTotalError(f"VirusTotal API {response.status_code}: {message}")
 
     def search(self, query: str) -> Any:

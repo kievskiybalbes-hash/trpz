@@ -19,3 +19,15 @@ cmake-build-*/
 quarantine/
 server_data/
 результати/
+
+.coverage
+htmlcov/
+coverage_html/
+.ruff_cache/
+.pytest_cache/
+*.egg-info/
+
+.claude/
+scripts/_split_output/
+scripts/_split_gui_output/
+scripts/_headers/

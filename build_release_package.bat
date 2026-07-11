@@ -23,17 +23,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
     "$setupVersioned=Join-Path $root 'release\IS-MalwareLab_Setup_0.5.4.1.exe';" ^
     "$setupGeneric=Join-Path $root 'release\IS-MalwareLab_Setup.exe';" ^
     "$dbExample=Join-Path $root 'database_url.example.txt';" ^
+    "$envExample=Join-Path $root '.env.example';" ^
     "$readme=Join-Path $root 'README.md';" ^
     "$techDoc=Join-Path $root 'TECH_BUILD_DOCUMENT.md';" ^
     "$changelog=Join-Path $root 'CHANGELOG.md';" ^
+    "$security=Join-Path $root 'SECURITY.md';" ^
     "if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force; }" ^
     "New-Item -ItemType Directory -Force -Path $stage | Out-Null;" ^
     "Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'IS-MalwareLab.exe') -Force;" ^
     "if (Test-Path $setupVersioned) { Copy-Item -LiteralPath $setupVersioned -Destination (Join-Path $stage 'IS-MalwareLab_Setup_0.5.4.1.exe') -Force; } elseif (Test-Path $setupGeneric) { Copy-Item -LiteralPath $setupGeneric -Destination (Join-Path $stage 'IS-MalwareLab_Setup.exe') -Force; }" ^
     "if (Test-Path $dbExample) { Copy-Item -LiteralPath $dbExample -Destination (Join-Path $stage 'database_url.example.txt') -Force; }" ^
+    "if (Test-Path $envExample) { Copy-Item -LiteralPath $envExample -Destination (Join-Path $stage '.env.example') -Force; }" ^
     "if (Test-Path $readme) { Copy-Item -LiteralPath $readme -Destination (Join-Path $stage 'README.md') -Force; }" ^
     "if (Test-Path $techDoc) { Copy-Item -LiteralPath $techDoc -Destination (Join-Path $stage 'TECH_BUILD_DOCUMENT.md') -Force; }" ^
     "if (Test-Path $changelog) { Copy-Item -LiteralPath $changelog -Destination (Join-Path $stage 'CHANGELOG.md') -Force; }" ^
+    "if (Test-Path $security) { Copy-Item -LiteralPath $security -Destination (Join-Path $stage 'SECURITY.md') -Force; }" ^
     "if (Test-Path $zip) { Remove-Item -LiteralPath $zip -Force; }" ^
     "Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -Force;"
 if errorlevel 1 (

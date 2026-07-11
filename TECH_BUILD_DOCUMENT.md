@@ -57,31 +57,37 @@ IS-MalwareLab — навчальна інформаційна система д�
 |---|---|
 | `main.py` | основна точка входу для CLI-аналізу файла |
 | `desktop_app.py` | запуск desktop-версії з вбудованим сервером |
-| `gui.py` | графічний інтерфейс клієнта |
+| `gui.py` | тонка точка входу GUI (логіка — у пакеті `desktop_gui/`) |
 | `database.py` | локальна БД для модуля аналізу/результатів |
 | `file_parser.py` | аналіз файлів і формування оцінки ризику |
-| `server.py` | серверна частина (HTTP API, БД, бізнес-логіка) |
+| `server.py` | тонка точка входу сервера (логіка — у пакеті `backend/`) |
 | `server_client.py` | клієнтська взаємодія із сервером |
 | `vt_api.py` | інтеграція з VirusTotal API |
 | `%LOCALAPPDATA%\IS-MalwareLab\quarantine` | ізоляція підозрілих файлів |
 | `%LOCALAPPDATA%\IS-MalwareLab\results` | збереження результатів аналізу |
 | `%LOCALAPPDATA%\IS-MalwareLab\server_data` | службові дані сервера (локальна SQLite БД) |
-| `%LOCALAPPDATA%\IS-MalwareLab\database\database_url.txt` | реальний рядок підключення до БД |
+| `%LOCALAPPDATA%\IS-MalwareLab\.env` | реальний рядок підключення до БД (`DATABASE_URL=...`) |
 | `requirements.txt` | залежності Python |
-| `database_url.example.txt` | приклад рядка підключення |
+| `.env.example` | приклад файлу з рядком підключення |
 | `build_exe.bat` | збірка EXE |
 | `build_release_package.bat` | створення релізного пакета |
 | `run_desktop.bat` | запуск desktop-версії |
 | `run_server.bat` | запуск сервера |
 
 ## 10. Змінні та конфігураційні файли
-- `DATABASE_URL` (змінна середовища):
+- `DATABASE_URL` (змінна середовища, найвищий пріоритет):
   - формат: `postgresql://user:password@host/database?sslmode=require`
-- `%LOCALAPPDATA%\IS-MalwareLab\database\database_url.txt`:
-  - локальний файл з рядком підключення;
-  - зчитується сервером як джерело `DATABASE_URL`.
-- `database_url.example.txt`:
+- `%LOCALAPPDATA%\IS-MalwareLab\.env`:
+  - персональний файл конфігурації у форматі `DATABASE_URL=...`;
+  - зчитується через `python-dotenv`, лише якщо `DATABASE_URL` ще не задано в
+    системному середовищі (реальна змінна середовища завжди має пріоритет).
+- `.env.example`:
   - шаблон без реальних секретів.
+- Застарілий `database_url.txt` (файл поруч зі скриптом/EXE) **більше не
+  зчитується** — це джерело було навмисно прибрано, оскільки дозволяло
+  випадково підключитися до чужої/production бази з локального запуску. Якщо
+  такий файл знайдено, застосунок лише пише попередження в лог і ігнорує
+  його вміст.
 - `VT_API_KEY`:
   - ключ VirusTotal API, задається окремо від коду.
 

@@ -1,1 +1,4 @@
-postgresql://USER:PASSWORD@HOST/DB_NAME?sslmode=require
+# DEPRECATED: this file format is no longer read by the application.
+# Use .env.example instead (copy to %LOCALAPPDATA%\IS-MalwareLab\database\.env,
+# or run setup_database_url.bat), or set the DATABASE_URL environment variable
+# directly. See .env.example and README.md for details.

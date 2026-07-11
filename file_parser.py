@@ -193,7 +193,7 @@ def guess_file_type(data: bytes, extension: str) -> str:
         return "Archive"
     if extension in DOCUMENT_EXTENSIONS or extension in MACRO_EXTENSIONS:
         return "Office/document"
-    if printable_ratio(data[:TYPE_DETECTION_LOOKAHEAD_BYTES * 2]) > 0.85:
+    if printable_ratio(data[: TYPE_DETECTION_LOOKAHEAD_BYTES * 2]) > 0.85:
         return "Text"
     return "Unknown binary"
 
@@ -220,15 +220,15 @@ def parse_pe(data: bytes) -> dict[str, Any]:
         optional_offset = pe_offset + OPTIONAL_HEADER_START_OFFSET
         section_offset = optional_offset + optional_size
         optional_magic = (
-            struct.unpack_from("<H", data, optional_offset)[0]
-            if optional_offset + 2 <= len(data)
-            else 0
+            struct.unpack_from("<H", data, optional_offset)[0] if optional_offset + 2 <= len(data) else 0
         )
 
         subsystem = None
-        if optional_magic in (IMAGE_NT_OPTIONAL_HDR32_MAGIC, IMAGE_NT_OPTIONAL_HDR64_MAGIC):
-            if optional_offset + SUBSYSTEM_FIELD_END_OFFSET <= len(data):
-                subsystem = struct.unpack_from("<H", data, optional_offset + SUBSYSTEM_FIELD_OFFSET)[0]
+        if optional_magic in (
+            IMAGE_NT_OPTIONAL_HDR32_MAGIC,
+            IMAGE_NT_OPTIONAL_HDR64_MAGIC,
+        ) and optional_offset + SUBSYSTEM_FIELD_END_OFFSET <= len(data):
+            subsystem = struct.unpack_from("<H", data, optional_offset + SUBSYSTEM_FIELD_OFFSET)[0]
 
         info.update(
             {
@@ -332,7 +332,11 @@ def risk_from_signals(
         add(RISK_POINTS_EXECUTABLE_FORMAT, "Виконуваний формат", f"Вміст визначено як {file_type}.")
 
     if entropy >= HIGH_ENTROPY_THRESHOLD:
-        add(RISK_POINTS_HIGH_ENTROPY, "Висока ентропія", "Файл може бути стиснений, зашифрований або упакований.")
+        add(
+            RISK_POINTS_HIGH_ENTROPY,
+            "Висока ентропія",
+            "Файл може бути стиснений, зашифрований або упакований.",
+        )
 
     for keyword in SCRIPT_KEYWORDS:
         if keyword in lower_data:

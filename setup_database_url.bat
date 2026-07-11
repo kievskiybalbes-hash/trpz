@@ -4,7 +4,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 set "APP_DATA_DIR=%LOCALAPPDATA%\IS-MalwareLab"
 set "DATABASE_DIR=%APP_DATA_DIR%\database"
-set "DATABASE_URL_FILE=%DATABASE_DIR%\database_url.txt"
+set "ENV_FILE=%DATABASE_DIR%\.env"
 
 echo Paste your Neon DATABASE_URL and press Enter.
 echo It must start with postgresql://
@@ -36,11 +36,11 @@ if errorlevel 4 (
 
 setx DATABASE_URL "%DATABASE_URL_VALUE%"
 if not exist "%DATABASE_DIR%" mkdir "%DATABASE_DIR%"
-> "%DATABASE_URL_FILE%" <nul set /p "=%DATABASE_URL_VALUE%"
+> "%ENV_FILE%" echo DATABASE_URL=%DATABASE_URL_VALUE%
 
 echo.
-echo DATABASE_URL was saved for your Windows user.
-echo It was also saved to %DATABASE_URL_FILE%.
+echo DATABASE_URL was saved for your Windows user (setx).
+echo It was also saved to %ENV_FILE% (.env format) as a fallback.
 echo Close old server/client windows and start them again.
 echo.
 pause

@@ -1,0 +1,502 @@
+openapi: 3.0.3
+info:
+  title: IS-MalwareLab API
+  description: >
+    HTTP API for the IS-MalwareLab desktop client (backend/ package).
+    See docs/API.md for a human-readable overview and docs/Security.md for
+    authentication/rate-limiting details.
+  version: "0.5.4.1"
+  license:
+    name: Proprietary
+servers:
+  - url: http://127.0.0.1:8080
+    description: Embedded desktop server (default)
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque token from POST /api/login
+
+  parameters:
+    search:
+      name: search
+      in: query
+      schema: { type: string }
+      description: Case-insensitive substring filter.
+    limit:
+      name: limit
+      in: query
+      schema: { type: integer, default: 100, minimum: 1, maximum: 500 }
+      description: Clamped server-side to [1, 500] regardless of the requested value.
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+      required: [error]
+
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        username: { type: string }
+        role: { type: string, enum: [user, manager, admin] }
+        is_active: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    LoginResponse:
+      type: object
+      properties:
+        token: { type: string }
+        user: { $ref: "#/components/schemas/User" }
+        expires_at: { type: string, format: date-time }
+
+    ScanReport:
+      type: object
+      properties:
+        filename: { type: string }
+        extension: { type: string }
+        size_bytes: { type: integer }
+        mime_type: { type: string }
+        file_type: { type: string }
+        md5: { type: string }
+        sha1: { type: string }
+        sha256: { type: string }
+        entropy: { type: number }
+        risk_level: { type: string, enum: ["Низький ризик", "Середній ризик", "Високий ризик"] }
+        risk_score: { type: integer, minimum: 0, maximum: 100 }
+        signals:
+          type: array
+          items:
+            type: object
+            properties:
+              points: { type: integer }
+              title: { type: string }
+              description: { type: string }
+        metadata: { type: object }
+        scan_id: { type: integer }
+
+    OkResponse:
+      type: object
+      properties:
+        ok: { type: boolean }
+        id: { type: integer }
+
+security:
+  - bearerAuth: []
+
+paths:
+  /api/health:
+    get:
+      summary: Liveness + database reachability + feature flags
+      security: []
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  service: { type: string }
+                  features:
+                    type: object
+                    properties: { virustotal: { type: boolean } }
+                  limits:
+                    type: object
+                    properties:
+                      max_upload_bytes: { type: integer }
+                      max_upload_mb: { type: integer }
+                  database:
+                    type: object
+                    properties:
+                      ok: { type: boolean }
+                      backend: { type: string, enum: [sqlite, postgresql] }
+
+  /api/register:
+    post:
+      summary: Create a user-role account
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 3 }
+                password: { type: string, minLength: 6 }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "429": { description: Rate limited }
+
+  /api/login:
+    post:
+      summary: Authenticate and obtain a session token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LoginResponse" }
+        "401": { description: Invalid credentials }
+        "429": { description: Rate limited, or the account is temporarily locked out }
+
+  /api/me:
+    get:
+      summary: Current user's profile
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { user: { $ref: "#/components/schemas/User" } }
+
+  /api/account/password:
+    post:
+      summary: Change own password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string }
+                new_password: { type: string, minLength: 6 }
+      responses:
+        "200": { description: OK }
+        "401": { description: Current password incorrect }
+
+  /api/analyze-file:
+    post:
+      summary: Statically analyze a base64-encoded file (never executed)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [filename, content_base64]
+              properties:
+                filename: { type: string }
+                content_base64: { type: string, description: "Optionally a data: URL." }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { scan: { $ref: "#/components/schemas/ScanReport" } }
+        "413": { description: File exceeds the configured upload limit }
+
+  /api/scans:
+    get:
+      summary: Scan history (own scans; manager+ sees everyone's)
+      parameters:
+        - $ref: "#/components/parameters/limit"
+        - name: include_json
+          in: query
+          schema: { type: string, enum: ["0", "1"], default: "0" }
+      responses:
+        "200": { description: OK }
+
+  /api/stats:
+    get:
+      summary: Aggregate scan statistics (manager+)
+      responses:
+        "200": { description: OK }
+        "403": { description: Forbidden }
+
+  /api/knowledge/options:
+    get:
+      summary: Dropdown data - families/threat-types/sources
+      responses: { "200": { description: OK } }
+
+  /api/knowledge/stats:
+    get:
+      summary: Knowledge-base aggregate statistics (manager+)
+      responses:
+        "200": { description: OK }
+        "403": { description: Forbidden }
+
+  /api/malware-samples:
+    get:
+      summary: List malware samples
+      parameters: [{ $ref: "#/components/parameters/search" }, { $ref: "#/components/parameters/limit" }]
+      responses: { "200": { description: OK } }
+    post:
+      summary: Create a malware sample
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [name] } } }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/OkResponse" } } } }
+
+  /api/indicators:
+    get:
+      summary: List indicators of compromise
+      parameters: [{ $ref: "#/components/parameters/search" }, { $ref: "#/components/parameters/limit" }]
+      responses: { "200": { description: OK } }
+    post:
+      summary: Create an indicator of compromise
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [value] } } }
+      responses: { "200": { description: OK } }
+
+  /api/incidents:
+    get:
+      summary: List incidents
+      parameters: [{ $ref: "#/components/parameters/search" }, { $ref: "#/components/parameters/limit" }]
+      responses: { "200": { description: OK } }
+    post:
+      summary: Create an incident
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [title] } } }
+      responses: { "200": { description: OK } }
+
+  /api/malware-families:
+    get:
+      summary: List malware families
+      parameters: [{ $ref: "#/components/parameters/search" }, { $ref: "#/components/parameters/limit" }]
+      responses: { "200": { description: OK } }
+    post:
+      summary: Create a malware family
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [name] } } }
+      responses: { "200": { description: OK } }
+
+  /api/threat-types:
+    get:
+      summary: List threat types
+      parameters: [{ $ref: "#/components/parameters/search" }, { $ref: "#/components/parameters/limit" }]
+      responses: { "200": { description: OK } }
+    post:
+      summary: Create a threat type
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [name] } } }
+      responses: { "200": { description: OK } }
+
+  /api/sources:
+    get:
+      summary: List intel sources
+      parameters: [{ $ref: "#/components/parameters/search" }, { $ref: "#/components/parameters/limit" }]
+      responses: { "200": { description: OK } }
+    post:
+      summary: Create an intel source
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [name] } } }
+      responses: { "200": { description: OK } }
+
+  /api/assets:
+    get:
+      summary: List assets
+      parameters: [{ $ref: "#/components/parameters/search" }, { $ref: "#/components/parameters/limit" }]
+      responses: { "200": { description: OK } }
+    post:
+      summary: Create an asset
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [name] } } }
+      responses: { "200": { description: OK } }
+
+  /api/reports:
+    get:
+      summary: List reports
+      parameters: [{ $ref: "#/components/parameters/search" }, { $ref: "#/components/parameters/limit" }]
+      responses: { "200": { description: OK } }
+    post:
+      summary: Create a report
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [title] } } }
+      responses: { "200": { description: OK } }
+
+  /api/import/virustotal:
+    post:
+      summary: Import a VirusTotal report by hash into the knowledge base
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sha256]
+              properties: { sha256: { type: string } }
+      responses:
+        "200": { description: OK }
+        "404": { description: VirusTotal has no report for this hash }
+
+  /api/support/tickets:
+    get:
+      summary: List own tickets (manager+ sees everyone's); pass ticket_id for one ticket + its messages
+      parameters:
+        - { $ref: "#/components/parameters/search" }
+        - { $ref: "#/components/parameters/limit" }
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: ticket_id
+          in: query
+          schema: { type: integer }
+      responses: { "200": { description: OK } }
+    post:
+      summary: Create a support ticket
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subject, message]
+              properties:
+                subject: { type: string }
+                message: { type: string }
+                category: { type: string, default: "Інше" }
+                priority: { type: string, default: "середній" }
+      responses: { "200": { description: OK } }
+
+  /api/support/tickets/delete:
+    post:
+      summary: Soft-delete a ticket (own, or any if manager+)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [ticket_id], properties: { ticket_id: { type: integer } } }
+      responses: { "200": { description: OK } }
+
+  /api/support/messages:
+    post:
+      summary: Reply to a ticket
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ticket_id, message]
+              properties:
+                ticket_id: { type: integer }
+                message: { type: string }
+      responses: { "200": { description: OK } }
+
+  /api/support/messages/delete:
+    post:
+      summary: Soft-delete a message (own, or any if manager+)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [message_id], properties: { message_id: { type: integer } } }
+      responses: { "200": { description: OK } }
+
+  /api/support/status:
+    post:
+      summary: Change a ticket's status (manager+)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ticket_id, status]
+              properties:
+                ticket_id: { type: integer }
+                status: { type: string, enum: ["очікування", "в роботі", "вирішено", "закрито"] }
+      responses:
+        "200": { description: OK }
+        "403": { description: Forbidden }
+
+  /api/support/audit:
+    get:
+      summary: Support-desk audit trail (admin)
+      parameters: [{ $ref: "#/components/parameters/limit" }]
+      responses:
+        "200": { description: OK }
+        "403": { description: Forbidden }
+
+  /api/users:
+    get:
+      summary: List all users (admin)
+      responses:
+        "200": { description: OK }
+        "403": { description: Forbidden }
+    post:
+      summary: Create a user with a chosen role (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string }
+                role: { type: string, enum: [user, manager, admin], default: user }
+      responses:
+        "200": { description: OK }
+        "403": { description: Forbidden }
+
+  /api/users/set-active:
+    post:
+      summary: Activate/deactivate a user (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id]
+              properties:
+                user_id: { type: integer }
+                is_active: { type: boolean }
+      responses:
+        "200": { description: OK }
+        "400": { description: user_id missing/invalid }
+        "403": { description: Forbidden, e.g. admin deactivating own account }
+
+  /api/users/change-role:
+    post:
+      summary: Change a user's role (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, role]
+              properties:
+                user_id: { type: integer }
+                role: { type: string, enum: [user, manager, admin] }
+      responses:
+        "200": { description: OK }
+        "400": { description: user_id or role missing/invalid }
+        "403": { description: Forbidden, e.g. admin changing own role }

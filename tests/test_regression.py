@@ -34,7 +34,6 @@ import constants  # noqa: E402
 import file_parser  # noqa: E402
 import server  # noqa: E402
 import vt_api  # noqa: E402
-from server_client import ApiError  # noqa: E402
 
 # Belt-and-suspenders: even if some ambient DATABASE_URL/database_url.txt is
 # present on the machine running these tests, force every server.py
@@ -141,9 +140,11 @@ class VirusTotalRateLimitTests(unittest.TestCase):
         fake_response.json.return_value = {"error": {"message": "Quota exceeded"}}
 
         client = vt_api.VirusTotalClient(api_key="dummy-key-for-test")
-        with mock.patch.object(client.session, "request", return_value=fake_response):
-            with self.assertRaises(vt_api.VirusTotalRateLimitError):
-                client._request("GET", "/files/deadbeef")
+        with (
+            mock.patch.object(client.session, "request", return_value=fake_response),
+            self.assertRaises(vt_api.VirusTotalRateLimitError),
+        ):
+            client._request("GET", "/files/deadbeef")
 
     def test_other_error_codes_raise_the_base_error_not_rate_limit(self):
         fake_response = mock.Mock()
@@ -152,9 +153,11 @@ class VirusTotalRateLimitTests(unittest.TestCase):
         fake_response.json.side_effect = ValueError("not json")
 
         client = vt_api.VirusTotalClient(api_key="dummy-key-for-test")
-        with mock.patch.object(client.session, "request", return_value=fake_response):
-            with self.assertRaises(vt_api.VirusTotalError) as ctx:
-                client._request("GET", "/files/deadbeef")
+        with (
+            mock.patch.object(client.session, "request", return_value=fake_response),
+            self.assertRaises(vt_api.VirusTotalError) as ctx,
+        ):
+            client._request("GET", "/files/deadbeef")
         self.assertNotIsInstance(ctx.exception, vt_api.VirusTotalRateLimitError)
 
 

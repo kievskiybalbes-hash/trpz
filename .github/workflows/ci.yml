@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  lint-and-test:
+    name: Lint, compile, test (Python ${{ matrix.python-version }})
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: isort (import order)
+        run: python -m isort --check-only --diff app_paths.py constants.py desktop_app.py file_parser.py gui.py logging_config.py main.py server.py server_client.py version.py vt_api.py backend desktop_gui tests
+
+      - name: Black (formatting)
+        run: python -m black --check app_paths.py constants.py desktop_app.py file_parser.py gui.py logging_config.py main.py server.py server_client.py version.py vt_api.py backend desktop_gui tests
+
+      - name: Ruff (lint)
+        run: python -m ruff check app_paths.py constants.py desktop_app.py file_parser.py gui.py logging_config.py main.py server.py server_client.py version.py vt_api.py backend desktop_gui tests
+
+      - name: Compile-check every module
+        run: |
+          python -m py_compile app_paths.py constants.py desktop_app.py file_parser.py gui.py logging_config.py main.py server.py server_client.py version.py vt_api.py
+          python -m py_compile backend/*.py desktop_gui/*.py tests/*.py
+
+      - name: Run test suite
+        env:
+          DATABASE_URL: ""
+        run: python -m unittest discover -s tests -v
+
+      - name: Coverage report
+        env:
+          DATABASE_URL: ""
+        run: |
+          python -m coverage run -m unittest discover -s tests
+          python -m coverage report
+          python -m coverage xml
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  build-exe:
+    name: Build Windows EXE
+    runs-on: windows-latest
+    needs: lint-and-test
+    # Only build on pushes (not every PR) to keep PR CI fast; artifact is
+    # still produced on every push to main/master for smoke-testing.
+    if: github.event_name == 'push'
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Build one-file EXE
+        run: python -m PyInstaller --noconfirm --clean FileParserDesktopOneFile.spec
+
+      - name: Verify no secrets are bundled
+        shell: bash
+        run: |
+          if grep -a -q "database_url" dist/IS-MalwareLab.exe; then
+            echo "::error::database_url string found inside the built EXE - aborting"
+            exit 1
+          fi
+
+      - name: Upload EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IS-MalwareLab-exe
+          path: dist/IS-MalwareLab.exe
+          retention-days: 14

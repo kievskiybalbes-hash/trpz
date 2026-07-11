@@ -1,0 +1,106 @@
+[project]
+name = "is-malwarelab"
+version = "0.5.4.1"
+description = "IS-MalwareLab -- навчальний застосунок для статичного аналізу файлів (desktop + server)."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Proprietary" }
+
+[tool.black]
+line-length = 110
+target-version = ["py312"]
+include = '\.pyi?$'
+extend-exclude = '''
+/(
+  venv
+  | build
+  | dist
+  | release
+  | \.git
+)/
+'''
+
+[tool.isort]
+profile = "black"
+line_length = 110
+known_first_party = [
+    "app_paths",
+    "backend",
+    "constants",
+    "desktop_gui",
+    "file_parser",
+    "gui",
+    "logging_config",
+    "main",
+    "server",
+    "server_client",
+    "version",
+    "vt_api",
+]
+skip = ["venv", "build", "dist", "release"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+extend-exclude = ["venv", "build", "dist", "release"]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "W",   # pycodestyle warnings
+    "F",   # pyflakes
+    "I",   # isort
+    "B",   # bugbear
+    "UP",  # pyupgrade
+    "S",   # bandit (security)
+    "C4",  # comprehensions
+    "SIM", # simplify
+]
+ignore = [
+    "E501",   # line length is enforced by black instead
+    "S101",   # assert is fine in tests
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Test fixture passwords/tokens are not secrets.
+"tests/*" = ["S101", "S105", "S106"]
+# SQL here is always parameterized for values; the only f-string-interpolated
+# parts are table/column names drawn from explicit allowlists (see
+# backend/config.py DICTIONARY_TABLES/LINK_TABLES) or hardcoded literals -
+# audited in the 2026-07 remediation pass, see backend/db.py docstrings.
+"backend/*" = ["S608"]
+# MD5/SHA-1 are computed for file identification / VirusTotal lookups, not
+# for any security purpose - SHA-256 is used wherever integrity matters.
+"vt_api.py" = ["S324"]
+"file_parser.py" = ["S324"]
+# 0.0.0.0 binding is opt-in only (HOST defaults to 127.0.0.1 unless PORT is
+# explicitly set by the operator, e.g. for a container deployment).
+"backend/config.py" = ["S104"]
+# `mid=msg.get("id")` as a lambda default is the standard idiom to capture
+# the current loop value in a Tkinter callback closure, not a bug.
+"desktop_gui/support_page.py" = ["B008"]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.coverage.run]
+branch = true
+source = ["."]
+omit = [
+    "tests/*",
+    "venv/*",
+    "build/*",
+    "dist/*",
+    "release/*",
+    "IS-MalwareLab-Qt/*",
+    "desktop_gui/*",
+    "gui.py",
+    "desktop_app.py",
+    "setup.py",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true

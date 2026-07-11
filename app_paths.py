@@ -19,7 +19,11 @@ RESULTS_DIR = os.path.join(APP_DATA_DIR, "results")
 LOGS_DIR = os.path.join(APP_DATA_DIR, "logs")
 DATABASE_DIR = os.path.join(APP_DATA_DIR, "database")
 
-DATABASE_URL_PATH = os.path.join(DATABASE_DIR, "database_url.txt")
+# Per-user .env file (DATABASE_URL=... etc.) - see server.load_environment_config().
+ENV_FILE_PATH = os.path.join(DATABASE_DIR, ".env")
+# Legacy plaintext DSN file, no longer read - kept only so the app can detect
+# it and warn the operator to migrate to ENV_FILE_PATH / a real env var.
+LEGACY_DATABASE_URL_FILE_PATH = os.path.join(DATABASE_DIR, "database_url.txt")
 SERVER_DB_PATH = os.path.join(SERVER_DATA_DIR, "parser_server.db")
 QUARANTINE_INDEX_PATH = os.path.join(QUARANTINE_DIR, "index.json")
 

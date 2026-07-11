@@ -51,7 +51,7 @@ class EmbeddedServer:
     def url(self) -> str:
         return server_url(self.http_server)
 
-    def start(self) -> "EmbeddedServer":
+    def start(self) -> EmbeddedServer:
         try:
             self.http_server = create_server(self.host, self.preferred_port)
         except OSError:

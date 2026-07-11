@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-and-release:
+    name: Build EXE + Installer + ZIP, publish release
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run test suite before releasing
+        env:
+          DATABASE_URL: ""
+        run: python -m unittest discover -s tests
+
+      - name: Build one-file EXE
+        run: python -m PyInstaller --noconfirm --clean FileParserDesktopOneFile.spec
+
+      - name: Verify no secrets are bundled in the EXE
+        shell: bash
+        run: |
+          if grep -a -q "database_url\|neondb_owner" dist/IS-MalwareLab.exe; then
+            echo "::error::A secret-looking string was found inside the built EXE - aborting release"
+            exit 1
+          fi
+
+      - name: Build installer (Inno Setup)
+        shell: cmd
+        run: |
+          "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+
+      - name: Stage release package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "release\package"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "dist\IS-MalwareLab.exe" "$stage\IS-MalwareLab.exe" -Force
+          Get-ChildItem "release\*Setup*.exe" | Copy-Item -Destination $stage -Force
+          Copy-Item ".env.example" "$stage\.env.example" -Force
+          Copy-Item "database_url.example.txt" "$stage\database_url.example.txt" -Force
+          Copy-Item "README.md" "$stage\README.md" -Force
+          Copy-Item "TECH_BUILD_DOCUMENT.md" "$stage\TECH_BUILD_DOCUMENT.md" -Force
+          Copy-Item "CHANGELOG.md" "$stage\CHANGELOG.md" -Force
+          Copy-Item "SECURITY.md" "$stage\SECURITY.md" -Force
+          $zip = "release\IS-MalwareLab_${{ github.ref_name }}.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          echo "ZIP_PATH=$zip" >> $env:GITHUB_ENV
+
+      - name: Verify no secrets in the release ZIP
+        shell: bash
+        run: |
+          if unzip -l "$ZIP_PATH" | grep -Ei "database_url\.txt$|\.db$|\.log$"; then
+            echo "::error::Release ZIP contains a file it should not - aborting release"
+            exit 1
+          fi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/IS-MalwareLab.exe
+            release/*Setup*.exe
+            release/IS-MalwareLab_${{ github.ref_name }}.zip
+          generate_release_notes: true

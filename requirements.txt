@@ -1,4 +1,5 @@
-requests
-tkinterdnd2
-pyinstaller
-psycopg2-binary
+requests==2.32.5
+tkinterdnd2==0.4.3
+pyinstaller==6.20.0
+psycopg2-binary==2.9.12
+python-dotenv==1.0.1
