@@ -22,7 +22,7 @@ from backend.config import (
     UserAlreadyExistsError,
 )
 from backend.db import execute_insert_returning_id, get_connection, is_unique_error
-from backend.utils import now_iso
+from backend.utils import now_iso, row_value
 
 
 def password_hash(password, salt=None, iterations=PASSWORD_HASH_ITERATIONS_CURRENT):
@@ -87,8 +87,16 @@ def maybe_upgrade_password_hash(conn, user_id, password, current_iterations):
 
 
 def is_account_locked(row):
-    """True if this users row is currently within its login-lockout window."""
-    locked_until = row["locked_until"]
+    """True if this users row is currently within its login-lockout window.
+
+    ``locked_until`` only exists on a row once the login-lockout schema
+    migration (schema.migrate_users_schema) has run against that database.
+    Use row_value() rather than row["locked_until"] so a row read before/
+    without that migration (e.g. the very first request against a database
+    that predates this feature) degrades to "not locked" instead of raising
+    KeyError/IndexError and turning into an HTTP 500.
+    """
+    locked_until = row_value(row, "locked_until")
     if not locked_until:
         return False
     try:
@@ -101,7 +109,7 @@ def register_failed_login(conn, row):
     """Increment the failed-attempt counter for ``row`` and lock the account
     for LOGIN_LOCKOUT_MINUTES once MAX_FAILED_LOGIN_ATTEMPTS is reached.
     """
-    attempts = (row["failed_login_attempts"] or 0) + 1
+    attempts = (row_value(row, "failed_login_attempts", 0) or 0) + 1
     locked_until = None
     if attempts >= MAX_FAILED_LOGIN_ATTEMPTS:
         locked_until = (datetime.now() + timedelta(minutes=LOGIN_LOCKOUT_MINUTES)).isoformat(

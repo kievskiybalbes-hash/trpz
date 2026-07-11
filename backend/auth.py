@@ -12,6 +12,7 @@ from backend.audit import audit, write_audit
 from backend.config import (
     LOGIN_LOCKOUT_MINUTES,
     PASSWORD_HASH_ITERATIONS_CURRENT,
+    PASSWORD_HASH_ITERATIONS_LEGACY,
     PUBLIC_REGISTRATION_ROLE,
     SESSION_HOURS,
     UserAlreadyExistsError,
@@ -26,7 +27,7 @@ from backend.security import (
     reset_failed_login,
     verify_password,
 )
-from backend.utils import now_iso, row_to_user
+from backend.utils import now_iso, row_to_user, row_value
 
 
 class AuthHandlersMixin:
@@ -52,7 +53,11 @@ class AuthHandlersMixin:
                 )
                 return
 
-            iterations = row["password_hash_iterations"] if row else PASSWORD_HASH_ITERATIONS_CURRENT
+            iterations = (
+                row_value(row, "password_hash_iterations", PASSWORD_HASH_ITERATIONS_LEGACY)
+                if row
+                else PASSWORD_HASH_ITERATIONS_CURRENT
+            )
             if not row or not verify_password(
                 password, row["password_salt"], row["password_hash"], iterations
             ):
@@ -124,7 +129,11 @@ class AuthHandlersMixin:
                 "SELECT * FROM users WHERE id=? AND is_active=1",
                 (user["id"],),
             ).fetchone()
-            iterations = row["password_hash_iterations"] if row else PASSWORD_HASH_ITERATIONS_CURRENT
+            iterations = (
+                row_value(row, "password_hash_iterations", PASSWORD_HASH_ITERATIONS_LEGACY)
+                if row
+                else PASSWORD_HASH_ITERATIONS_CURRENT
+            )
             if not row or not verify_password(
                 current_password, row["password_salt"], row["password_hash"], iterations
             ):
